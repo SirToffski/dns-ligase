@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -55,13 +56,30 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 static INTERNAL_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 
 #[derive(Debug)]
-struct QueryKey {
+struct ReplyValidator<'a> {
     id: u16,
     opcode: u16,
-    questions: Vec<DnsQuestion>,
+    questions: Cow<'a, [DnsQuestion]>,
+    /// Set only after a complete reply matches. Keeping it here lets the socket
+    /// and timeout futures return just the wire buffer.
+    message: Option<DnsMessage>,
 }
 
-impl QueryKey {
+struct UpstreamReply {
+    wire: Vec<u8>,
+    message: DnsMessage,
+}
+
+impl<'a> ReplyValidator<'a> {
+    fn new(header: &DnsHeader, questions: Cow<'a, [DnsQuestion]>) -> Self {
+        Self {
+            id: header.id,
+            opcode: header.flags & 0x7800,
+            questions,
+            message: None,
+        }
+    }
+
     fn parse(query: &[u8]) -> io::Result<Self> {
         if query.len() > MAX_DNS_MESSAGE {
             return Err(io::Error::new(
@@ -81,11 +99,7 @@ impl QueryKey {
         for _ in 0..header.qdcount {
             questions.push(DnsQuestion::parse(&mut reader)?);
         }
-        Ok(Self {
-            id: header.id,
-            opcode: header.flags & 0x7800,
-            questions,
-        })
+        Ok(Self::new(&header, Cow::Owned(questions)))
     }
 
     fn matches_questions(&self, questions: &[DnsQuestion]) -> bool {
@@ -99,7 +113,7 @@ impl QueryKey {
 
     /// A UDP TC reply may stop inside an answer. Its header and complete
     /// question must still match before it can trigger a TCP retry.
-    fn matches_response(&self, wire: &[u8], allow_partial_tc: bool) -> io::Result<bool> {
+    fn matches_response(&mut self, wire: &[u8], allow_partial_tc: bool) -> io::Result<bool> {
         let mut reader = std::io::Cursor::new(wire);
         let header = DnsHeader::parse(&mut reader)?;
         if header.id != self.id
@@ -117,7 +131,12 @@ impl QueryKey {
         }
         // Fully validate ordinary replies before reusing a socket. Opaque
         // record data remains in its original packet for downstream delivery.
-        Ok(self.matches_questions(&DnsMessage::parse(wire)?.questions))
+        let message = DnsMessage::parse(wire)?;
+        if !self.matches_questions(&message.questions) {
+            return Ok(false);
+        }
+        self.message = Some(message);
+        Ok(true)
     }
 }
 
@@ -171,32 +190,56 @@ impl Upstream {
         let id = INTERNAL_QUERY_ID.fetch_add(1, Ordering::Relaxed);
         let query = DnsMessage::new_query(id, host, 1);
         let wire = query.serialize()?;
-        let resp_bytes = self.udp_query_with_fallback(&wire).await?;
-        if tc_bit_set(&resp_bytes) {
+        let reply = self
+            .complete_reply(&wire, &query, ClientTransport::Udp)
+            .await?;
+        if tc_bit_set(&reply.wire) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Truncated bootstrap DNS response",
             ));
         }
-        let resp = DnsMessage::parse(&resp_bytes)?;
-        Ok(resp.a_records())
+        Ok(reply.message.a_records())
     }
 
-    async fn udp_query_with_fallback(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let response = self.udp_query(query).await?;
-        if tc_bit_set(&response) {
-            self.tcp_query(query).await
-        } else {
-            Ok(response)
+    async fn complete_reply(
+        &self,
+        query: &[u8],
+        request: &DnsMessage,
+        transport: ClientTransport,
+    ) -> io::Result<UpstreamReply> {
+        let mut validator = ReplyValidator::new(&request.header, Cow::Borrowed(&request.questions));
+        let mut wire = match transport {
+            ClientTransport::Udp => self.udp_wire(query, &mut validator).await?,
+            ClientTransport::Tcp => self.tcp_wire(query, &mut validator).await?,
+        };
+        if matches!(transport, ClientTransport::Udp) && tc_bit_set(&wire) {
+            wire = self.tcp_wire(query, &mut validator).await?;
         }
+        let message = validator.message.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Missing complete upstream reply",
+            )
+        })?;
+        Ok(UpstreamReply { wire, message })
     }
 
     /// One overall deadline covers checkout, send, stale replies and return.
     /// Any failed or contaminated socket is discarded.
+    #[allow(dead_code)] // Public wire-only library API.
     pub async fn udp_query(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let key = QueryKey::parse(query)?;
+        self.udp_wire(query, &mut ReplyValidator::parse(query)?)
+            .await
+    }
+
+    async fn udp_wire(
+        &self,
+        query: &[u8],
+        validator: &mut ReplyValidator<'_>,
+    ) -> io::Result<Vec<u8>> {
         let deadline = Instant::now() + UPSTREAM_TIMEOUT;
-        timeout_at(deadline, self.udp_exchange(query, &key, deadline))
+        timeout_at(deadline, self.udp_exchange(query, validator, deadline))
             .await
             .map_err(|_| upstream_timeout("UDP"))?
     }
@@ -204,7 +247,7 @@ impl Upstream {
     async fn udp_exchange(
         &self,
         query: &[u8],
-        key: &QueryKey,
+        validator: &mut ReplyValidator<'_>,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
         // The caller's deadline includes waiting for an exchange slot.
@@ -239,7 +282,7 @@ impl Upstream {
                     "Upstream UDP reply exceeds advertised buffer",
                 ));
             }
-            if !key.matches_response(&buf[..len], true)? {
+            if !validator.matches_response(&buf[..len], true)? {
                 reusable = false;
                 log::debug!("Discarding stale upstream UDP reply");
                 continue;
@@ -257,10 +300,19 @@ impl Upstream {
 
     /// Match complete replies and retry a dead pooled connection once. Both
     /// attempts share a single deadline, rather than extending it per I/O.
+    #[allow(dead_code)] // Public wire-only library API.
     pub async fn tcp_query(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let key = QueryKey::parse(query)?;
+        self.tcp_wire(query, &mut ReplyValidator::parse(query)?)
+            .await
+    }
+
+    async fn tcp_wire(
+        &self,
+        query: &[u8],
+        validator: &mut ReplyValidator<'_>,
+    ) -> io::Result<Vec<u8>> {
         let deadline = Instant::now() + UPSTREAM_TIMEOUT;
-        timeout_at(deadline, self.tcp_exchange(query, &key, deadline))
+        timeout_at(deadline, self.tcp_exchange(query, validator, deadline))
             .await
             .map_err(|_| upstream_timeout("TCP"))?
     }
@@ -268,7 +320,7 @@ impl Upstream {
     async fn tcp_exchange(
         &self,
         query: &[u8],
-        key: &QueryKey,
+        validator: &mut ReplyValidator<'_>,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
         let _exchange = self
@@ -278,7 +330,7 @@ impl Upstream {
             .expect("semaphore stays open");
         let pooled = self.tcp_pool.lock().await.pop_back();
         if let Some(stream) = pooled {
-            match Self::tcp_query_on(stream, query, key, deadline).await {
+            match Self::tcp_query_on(stream, query, validator, deadline).await {
                 Ok((stream, bytes, reusable)) => {
                     if reusable {
                         self.return_tcp(stream).await;
@@ -292,7 +344,8 @@ impl Upstream {
         }
         let stream = TcpStream::connect(self.addr).await?;
         stream.set_nodelay(true)?;
-        let (stream, bytes, reusable) = Self::tcp_query_on(stream, query, key, deadline).await?;
+        let (stream, bytes, reusable) =
+            Self::tcp_query_on(stream, query, validator, deadline).await?;
         if reusable {
             self.return_tcp(stream).await;
         }
@@ -309,7 +362,7 @@ impl Upstream {
     async fn tcp_query_on(
         mut stream: TcpStream,
         query: &[u8],
-        key: &QueryKey,
+        validator: &mut ReplyValidator<'_>,
         deadline: Instant,
     ) -> io::Result<(TcpStream, Vec<u8>, bool)> {
         write_tcp_frame(&mut stream, query, deadline).await?;
@@ -321,7 +374,7 @@ impl Upstream {
             let len = stream.read_u16().await? as usize;
             let mut reply = vec![0; len];
             stream.read_exact(&mut reply).await?;
-            if key.matches_response(&reply, false)? {
+            if validator.matches_response(&reply, false)? {
                 return Ok((stream, reply, reusable));
             }
             reusable = false;
@@ -384,12 +437,12 @@ async fn process_query(
         });
     }
     let outgoing = query_with_udp_size(packet, opt_offset, EDNS_BUFFER_SIZE as u16);
-    let response = match transport {
-        ClientTransport::Udp => state.upstream.udp_query_with_fallback(&outgoing).await,
-        ClientTransport::Tcp => state.upstream.tcp_query(&outgoing).await,
-    };
-    let mut wire = match response {
-        Ok(wire) => wire,
+    let response = state
+        .upstream
+        .complete_reply(&outgoing, &msg, transport)
+        .await;
+    let UpstreamReply { mut wire, message } = match response {
+        Ok(reply) => reply,
         Err(error) => {
             log::error!(
                 "DNS exchange with {} failed: {error}",
@@ -406,8 +459,7 @@ async fn process_query(
     // exempts this entire query from filtering. It does not allow the target
     // for any other query.
     if matches!(outcome, MatchOutcome::Forwarded) {
-        let response = DnsMessage::parse(&wire)?;
-        for target in response
+        for target in message
             .answers
             .iter()
             .filter_map(|rr| rr.cname_target.as_ref())
@@ -428,8 +480,11 @@ async fn process_query(
             }
         }
     }
-    if matches!(transport, ClientTransport::Udp) && wire.len() > client_udp_limit(&msg) {
-        wire = truncate_response(&wire, client_udp_limit(&msg))?;
+    if matches!(transport, ClientTransport::Udp) {
+        let limit = client_udp_limit(&msg);
+        if wire.len() > limit {
+            wire = truncate_response(message, limit)?;
+        }
     }
     Ok(QueryResult {
         wire,
@@ -711,8 +766,7 @@ fn client_udp_limit(msg: &DnsMessage) -> usize {
 
 /// Keep the question and OPT when they fit, setting TC so the client retries
 /// over TCP. Oversized OPT options cannot inflate the truncated reply.
-fn truncate_response(resp: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-    let mut msg = DnsMessage::parse(resp)?;
+fn truncate_response(mut msg: DnsMessage, limit: usize) -> io::Result<Vec<u8>> {
     msg.answers.clear();
     msg.authorities.clear();
     // Keep only the OPT record (if any) in additionals; drop everything else.
@@ -804,7 +858,7 @@ mod tests {
         let serialized = msg.serialize().unwrap();
         assert!(serialized.len() > 512);
 
-        let truncated = truncate_response(&serialized, 512).unwrap();
+        let truncated = truncate_response(msg, 512).unwrap();
         let parsed = DnsMessage::parse(&truncated).unwrap();
 
         assert_ne!(parsed.header.flags & 0x0200, 0, "TC bit must be set");
@@ -1009,6 +1063,32 @@ mod tests {
             Some("tracker.site.com"),
             "CNAME target must resolve through compression pointer"
         );
+    }
+
+    #[tokio::test]
+    async fn forwarding_preserves_compressed_reply_bytes_after_cname_inspection() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = QueryState {
+            upstream: Arc::new(Upstream::new(socket.local_addr().unwrap())),
+            blocklist: Arc::default(),
+            clients: Arc::default(),
+            log_queries: false,
+        };
+        let expected = build_cname_response(true);
+        let query = DnsMessage::new_query(0x1234, "metrics.site.com", 1)
+            .serialize()
+            .unwrap();
+        let respond = async {
+            let mut buf = [0; 512];
+            let (_, peer) = socket.recv_from(&mut buf).await.unwrap();
+            socket.send_to(&expected, peer).await.unwrap();
+        };
+        let client = Ipv4Addr::LOCALHOST.into();
+        let (result, ()) = tokio::join!(
+            process_query(&query, &state, ClientTransport::Udp, client),
+            respond
+        );
+        assert_eq!(result.unwrap().wire, expected);
     }
 
     #[test]

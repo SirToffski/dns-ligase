@@ -27,7 +27,7 @@ fn truncated_response_drops_oversized_options_and_preserves_extended_rcode() {
     msg.add_opt_record(1232).unwrap();
     msg.additionals[0].ttl = 0x0100_8000;
     msg.additionals[0].rdata = vec![0; 1000];
-    let wire = truncate_response(&msg.serialize().unwrap(), 512).unwrap();
+    let wire = truncate_response(msg, 512).unwrap();
     assert!(wire.len() <= 512);
     let parsed = DnsMessage::parse(&wire).unwrap();
     assert_ne!(parsed.header.flags & 0x0200, 0);

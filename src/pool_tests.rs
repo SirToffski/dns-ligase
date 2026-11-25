@@ -319,7 +319,7 @@ async fn tcp_length_and_body_reads_share_one_deadline() {
 #[test]
 fn partial_tc_requires_matching_header_and_complete_question() {
     let request = query(1, "example.test");
-    let key = QueryKey::parse(&request).unwrap();
+    let mut key = ReplyValidator::parse(&request).unwrap();
     let mut partial = reply(&request).serialize().unwrap();
     partial[2] |= 0x02;
     partial[7] = 1; // claims an answer but ends after the complete question
@@ -335,20 +335,20 @@ fn partial_tc_requires_matching_header_and_complete_question() {
 #[test]
 fn missing_or_extra_questions_cannot_match() {
     let request = query(1, "example.test");
-    let key = QueryKey::parse(&request).unwrap();
+    let mut key = ReplyValidator::parse(&request).unwrap();
     let mut response = reply(&request);
     response.questions.clear();
     assert!(!key
         .matches_response(&response.serialize().unwrap(), false)
         .unwrap());
-    assert!(QueryKey::parse(&response.serialize().unwrap()).is_err());
+    assert!(ReplyValidator::parse(&response.serialize().unwrap()).is_err());
     let mut request = DnsMessage::parse(&request).unwrap();
     request.questions.push(DnsQuestion {
         name: "second.test".into(),
         qtype: 28,
         qclass: 1,
     });
-    let key = QueryKey::parse(&request.serialize().unwrap()).unwrap();
+    let mut key = ReplyValidator::parse(&request.serialize().unwrap()).unwrap();
     let mut response = request.clone();
     response.header.flags = 0x8180;
     assert!(key
