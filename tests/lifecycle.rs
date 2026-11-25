@@ -745,7 +745,7 @@ async fn regex_list_diagnostics_include_url_line_and_summary() {
 
 #[test]
 fn stats_filter_options_require_a_value() {
-    for flag in ["--domain", "--src", "--since"] {
+    for flag in ["--config", "--domain", "--src", "--since"] {
         let output = Command::new(env!("CARGO_BIN_EXE_dns-ligase"))
             .args(["stats", flag])
             .output()
@@ -753,4 +753,46 @@ fn stats_filter_options_require_a_value() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("requires a value"));
     }
+}
+
+#[test]
+fn stats_reads_the_namespace_from_the_selected_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("dns-ligase-stats-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let journalctl = dir.join("journalctl");
+    fs::write(&journalctl, "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\n").unwrap();
+    fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        dir.join("namespaced.toml"),
+        "[logging]\nnamespace = 'ligase'\n",
+    )
+    .unwrap();
+    fs::write(dir.join("default.toml"), "[logging]\nqueries = true\n").unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dns-ligase"))
+            .current_dir(&dir)
+            .env("PATH", &dir)
+            .env("DNS_LIGASE_CONFIG", "namespaced.toml")
+            .arg("stats")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let named = run(&["--blocked", "--summary"]);
+    assert!(named.status.success());
+    let args = String::from_utf8(named.stderr).unwrap();
+    assert!(args.lines().any(|arg| arg == "--namespace=ligase"));
+    assert!(args.lines().any(|arg| arg == "QUERY_ACTION=blocked"));
+
+    let default = run(&["--config", "default.toml"]);
+    assert!(default.status.success());
+    assert!(!String::from_utf8_lossy(&default.stderr).contains("--namespace"));
+
+    let missing = run(&["--config", "missing.toml"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read missing.toml"));
+    fs::remove_dir_all(dir).unwrap();
 }

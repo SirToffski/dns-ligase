@@ -4,13 +4,14 @@ mod config;
 mod dns;
 mod journald;
 mod reload;
-mod stats;
 mod upstream;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use crate::upstream::UdpForwarder;
+use rust_dns::stats;
+use std::path::{Path, PathBuf};
 use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
@@ -49,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Parse `stats` subcommand flags and run the stats query.
 fn run_stats_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut filter = stats::StatsFilter::default();
+    let mut config_path = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -57,6 +59,10 @@ fn run_stats_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--forwarded" => filter.forwarded = true,
             "--bypassed" => filter.bypassed = true,
             "--summary" => filter.summary = true,
+            "--config" => {
+                i += 1;
+                config_path = Some(PathBuf::from(stats_value(args, i, "--config")?));
+            }
             "--domain" | "-d" => {
                 i += 1;
                 filter.domain = Some(stats_value(args, i, "--domain")?);
@@ -73,6 +79,8 @@ fn run_stats_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Usage: dns-ligase stats [OPTIONS]");
                 println!();
                 println!("Options:");
+                println!("  --config <path> Read [logging].namespace from this config");
+                println!("                  (default: DNS_LIGASE_CONFIG or /etc/dns-ligase/config.toml)");
                 println!("  --blocked       Show only blocked queries");
                 println!("  --allowed       Show only allowed queries");
                 println!("  --forwarded     Show only forwarded queries");
@@ -93,7 +101,28 @@ fn run_stats_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         i += 1;
     }
-    stats::run_stats(filter)
+    let config_path =
+        config_path.or_else(|| std::env::var_os("DNS_LIGASE_CONFIG").map(PathBuf::from));
+    let namespace = stats_namespace(config_path.as_deref())?;
+    stats::run_stats_in_namespace(filter, namespace.as_deref())
+}
+
+fn stats_namespace(explicit: Option<&Path>) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct StatsConfig {
+        #[serde(default)]
+        logging: config::LoggingConfig,
+    }
+
+    let path = explicit.unwrap_or(Path::new("/etc/dns-ligase/config.toml"));
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
+    };
+    let config: StatsConfig =
+        toml::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+    Ok(config.logging.namespace)
 }
 
 fn stats_value(

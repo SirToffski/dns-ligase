@@ -19,6 +19,11 @@ regex_block = ["^(.+[_.-])?telemetry[_.-]"]
 # Regexes use regex syntax, not shell globs such as "*.example.com".
 regex_allow = []
 
+[logging]
+queries = false
+# Match the service's LogNamespace= to read that journal with dns-ligase stats.
+# namespace = "ligase"
+
 # Optional per-client policy. Sources are IPs or CIDR ranges.
 # [clients]
 # Forward everything from these sources with no filtering at all.

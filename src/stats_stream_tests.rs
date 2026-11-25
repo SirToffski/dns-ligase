@@ -112,7 +112,7 @@ fn journalctl_receives_only_exact_action_filters() {
         since: Some("1 hour ago".into()),
         ..Default::default()
     };
-    let command = journal_command(&filter);
+    let command = journal_command(&filter, None);
     let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
     assert_eq!(
         args,

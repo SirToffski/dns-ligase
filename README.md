@@ -119,7 +119,9 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
 - Each log entry carries: source IP, domain, query type, action (blocked/allowed/forwarded/bypassed), and the matched rule
 - One filtering decision is logged per completed response. Failed delivery produces an operational error rather than a misleading success entry. Journal writes are nonblocking and best-effort; entries may be dropped if journald is unavailable or congested.
 - `dns-ligase stats` streams journal entries and prints rows as they arrive. Summaries retain counts per action/domain/source rather than every query. Exact action filters are sent to journalctl; domain and source filters remain case-sensitive substrings. Times are printed in UTC.
-- Filter options requiring a value (`--domain`, `--src`, `--since`) reject missing arguments. Closing a downstream pipe stops and reaps journalctl cleanly.
+- If the service uses `LogNamespace=ligase`, set `namespace = "ligase"` under `[logging]` in `/etc/dns-ligase/config.toml`. Every `stats` shortcut then reads that journal. The CLI reads the setting on each invocation. Omitting it selects the default journal.
+- For a custom config path, use `dns-ligase stats --config PATH` or set `DNS_LIGASE_CONFIG`. The flag takes precedence. With neither override, `stats` reads the packaged path above from any working directory. If that file is absent, it uses the default journal.
+- Options requiring a value (`--config`, `--domain`, `--src`, `--since`) reject missing arguments. Closing a downstream pipe stops and reaps journalctl cleanly.
 - Examples:
   ```
   dns-ligase stats                        # all recent queries
@@ -131,7 +133,7 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
   dns-ligase stats --summary              # aggregate: totals, top blocked, top sources
   dns-ligase stats | fzf                  # fuzzy search interactively
   ```
-- Log retention is controlled by journald globally; add a drop-in for 3 days:
+- journald controls retention. For a named journal such as `ligase`, set retention in `/etc/systemd/journald@ligase.conf` or its `.conf.d/` drop-ins. For three days in the default journal, use:
   ```
   # /etc/systemd/journald.conf.d/retention.conf
   [Journal]
@@ -232,6 +234,7 @@ regex_allow = []
 # Enable per-query logging to journald with structured fields.
 # View with: dns-ligase stats [--blocked|--allowed|--bypassed|--src|--domain|--summary]
 queries = false
+# namespace = "ligase"    # match LogNamespace= in the systemd unit
 
 [clients]
 # Optional. See "Per-client rules" below.

@@ -70,6 +70,8 @@ pub struct LoggingConfig {
     /// stderr via env_logger). Defaults to false.
     #[serde(default)]
     pub queries: bool,
+    /// Journal namespace read by `stats`. The service unit controls where logs are written.
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

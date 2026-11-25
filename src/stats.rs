@@ -256,9 +256,12 @@ fn read_entries(
     Ok(summary)
 }
 
-fn journal_command(filter: &StatsFilter) -> Command {
+fn journal_command(filter: &StatsFilter, namespace: Option<&str>) -> Command {
     let mut command = Command::new("journalctl");
     command.args(["-u", "dns-ligase", "--output=json", "--no-pager"]);
+    if let Some(namespace) = namespace {
+        command.arg(format!("--namespace={namespace}"));
+    }
     if let Some(since) = &filter.since {
         command.arg("--since").arg(since);
     }
@@ -316,7 +319,18 @@ fn run_command(
 }
 
 pub fn run_stats(filter: StatsFilter) -> Result<(), Box<dyn std::error::Error>> {
-    run_command(journal_command(&filter), &filter, &mut io::stdout().lock())?;
+    run_stats_in_namespace(filter, None)
+}
+
+pub fn run_stats_in_namespace(
+    filter: StatsFilter,
+    namespace: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_command(
+        journal_command(&filter, namespace),
+        &filter,
+        &mut io::stdout().lock(),
+    )?;
     Ok(())
 }
 #[cfg(test)]
