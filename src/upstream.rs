@@ -11,7 +11,7 @@ use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::blocklist::{Blocklist, MatchOutcome};
 use crate::clients::ClientPolicy;
-use crate::config::UpstreamConfig;
+use crate::config::{ServerConfig, UpstreamConfig};
 use crate::dns::{
     qtype_str, query_with_udp_size, DnsHeader, DnsMessage, DnsQuestion, EDNS_DO, MAX_DNS_MESSAGE,
 };
@@ -561,106 +561,215 @@ where
 
 pub type QueryStateHandle = Arc<RwLock<Arc<QueryState>>>;
 
-pub struct UdpForwarder {
-    udp_handlers: Arc<Semaphore>,
-    tcp_clients: Arc<Semaphore>,
-    udp_socket: Arc<UdpSocket>,
-    tcp_listener: Arc<TcpListener>,
+#[derive(Clone)]
+struct ListenerPair {
+    addr: SocketAddr,
+    udp: Arc<UdpSocket>,
+    tcp: Arc<TcpListener>,
+}
+
+impl ListenerPair {
+    async fn bind(
+        addr: impl tokio::net::ToSocketAddrs + std::fmt::Display + Copy,
+    ) -> io::Result<Self> {
+        let udp = UdpSocket::bind(addr)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("bind UDP {addr}: {e}")))?;
+        let addr = udp.local_addr()?;
+        let tcp = TcpListener::bind(addr)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("bind TCP {addr}: {e}")))?;
+        Ok(Self {
+            addr,
+            udp: Arc::new(udp),
+            tcp: Arc::new(tcp),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OptionalListener {
+    addr: SocketAddr,
+    interval: Duration,
+    timeout: Duration,
+}
+
+impl OptionalListener {
+    async fn bind(self) -> Option<ListenerPair> {
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match ListenerPair::bind(self.addr).await {
+                Ok(pair) => {
+                    log::info!("Optional listener active on {} (UDP and TCP)", self.addr);
+                    return Some(pair);
+                }
+                Err(e) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        log::warn!("Optional listener {} timed out: {e}", self.addr);
+                        return None;
+                    }
+                    let retry_at = (now + self.interval).min(deadline);
+                    log::warn!(
+                        "Optional listener {} unavailable: {e}; retrying in {:?}",
+                        self.addr,
+                        retry_at - now
+                    );
+                    tokio::time::sleep_until(retry_at).await;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClientHandlers {
+    udp_slots: Arc<Semaphore>,
+    tcp_slots: Arc<Semaphore>,
     state: QueryStateHandle,
+}
+
+impl ClientHandlers {
+    async fn serve(self, pair: ListenerPair) {
+        tokio::join!(self.receive_udp(pair.udp), self.accept_tcp(pair.tcp));
+    }
+
+    async fn receive_udp(&self, socket: Arc<UdpSocket>) {
+        let mut buf = vec![0; MAX_DNS_MESSAGE];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((len, addr)) => {
+                    // An idle listener must never reserve a shared handler slot.
+                    let slot = self
+                        .udp_slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("semaphore stays open");
+                    let packet = buf[..len].to_vec();
+                    let state = self.state.clone();
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        if let Err(e) =
+                            UdpForwarder::handle_udp_query(socket, state, addr, packet).await
+                        {
+                            log::error!("UDP query error: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    log::error!("UDP recv error: {e}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            }
+        }
+    }
+
+    async fn accept_tcp(&self, listener: Arc<TcpListener>) {
+        loop {
+            let (mut stream, addr) = match listener.accept().await {
+                Ok(client) => client,
+                Err(e) => {
+                    log::error!("TCP accept error: {e}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
+            let slot = self
+                .tcp_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore stays open");
+            if let Err(e) = stream.set_nodelay(true) {
+                log::warn!("Could not configure TCP client {addr}: {e}");
+                continue;
+            }
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                if let Err(e) = UdpForwarder::handle_tcp_query(&mut stream, state, addr).await {
+                    log::error!("TCP query error: {e}");
+                }
+            });
+        }
+    }
+}
+
+pub struct UdpForwarder {
+    required: Vec<ListenerPair>,
+    optional: Vec<OptionalListener>,
+    handlers: ClientHandlers,
 }
 
 impl UdpForwarder {
     pub async fn new(listen_addr: &str, state: QueryStateHandle) -> io::Result<Self> {
-        let socket = UdpSocket::bind(listen_addr).await?;
-        // Bind both transports before reporting readiness, using the actual
-        // UDP address so port 0 also selects the same port for TCP.
-        let listener = TcpListener::bind(socket.local_addr()?).await?;
         Ok(Self {
-            udp_handlers: Arc::new(Semaphore::new(MAX_UDP_HANDLERS)),
-            tcp_clients: Arc::new(Semaphore::new(MAX_TCP_CLIENTS)),
-            udp_socket: Arc::new(socket),
-            tcp_listener: Arc::new(listener),
-            state,
+            required: vec![ListenerPair::bind(listen_addr).await?],
+            optional: Vec::new(),
+            handlers: ClientHandlers {
+                udp_slots: Arc::new(Semaphore::new(MAX_UDP_HANDLERS)),
+                tcp_slots: Arc::new(Semaphore::new(MAX_TCP_CLIENTS)),
+                state,
+            },
         })
     }
 
-    pub async fn run(&self) -> io::Result<()> {
-        let mut tasks = Vec::new();
-
-        // UDP Task
-        let udp_socket = Arc::clone(&self.udp_socket);
-        let state_udp = Arc::clone(&self.state);
-        let udp_handlers = self.udp_handlers.clone();
-
-        tasks.push(tokio::spawn(async move {
-            let mut buf = [0u8; 65535];
-            loop {
-                let slot = udp_handlers
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("semaphore stays open");
-                match udp_socket.recv_from(&mut buf).await {
-                    Ok((len, addr)) => {
-                        let packet = buf[..len].to_vec();
-                        let state_ref = Arc::clone(&state_udp);
-                        let socket_ref = Arc::clone(&udp_socket);
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            if let Err(e) =
-                                Self::handle_udp_query(socket_ref, state_ref, addr, packet).await
-                            {
-                                log::error!("UDP query error: {}", e);
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        log::error!("UDP recv error: {}", e);
-                        // Transient (e.g. resource pressure) — stay alive. A
-                        // short nap avoids a hot spin if the error persists.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        }));
-
-        // TCP Task
-        let listener = Arc::clone(&self.tcp_listener);
-        let state_tcp = Arc::clone(&self.state);
-        let tcp_clients = self.tcp_clients.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                let slot = tcp_clients
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("semaphore stays open");
-                let (mut stream, addr) = match listener.accept().await {
-                    Ok(client) => client,
-                    Err(e) => {
-                        log::error!("TCP accept error: {e}");
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
-                        continue;
-                    }
-                };
-                if let Err(e) = stream.set_nodelay(true) {
-                    log::warn!("Could not configure TCP client {addr}: {e}");
-                    continue;
-                }
-                let state_ref = Arc::clone(&state_tcp);
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    if let Err(e) = Self::handle_tcp_query(&mut stream, state_ref, addr).await {
-                        log::error!("TCP query error: {e}");
-                    }
-                });
-            }
-        }));
-
-        for task in tasks {
-            let _ = task.await;
+    pub async fn from_config(config: &ServerConfig, state: QueryStateHandle) -> io::Result<Self> {
+        config.validate()?;
+        let (first, rest) = config.listen_addr.split_first().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listen_addr needs a required address",
+            )
+        })?;
+        let endpoint = |host: &str, port: u16| match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{host}:{port}"), // legacy hostname or bracketed IPv6
+        };
+        let mut server = Self::new(&endpoint(first, config.listen_port), state).await?;
+        // For port zero, reuse the first pair's assigned port for every address.
+        let port = server.required[0].addr.port();
+        for host in rest {
+            server
+                .required
+                .push(ListenerPair::bind(endpoint(host, port).as_str()).await?);
         }
+        server.optional = config
+            .optional_listen_addr
+            .iter()
+            .map(|&ip| OptionalListener {
+                addr: SocketAddr::new(ip, port),
+                interval: Duration::from_secs(
+                    config.optional_bind_retry_interval_secs.get().into(),
+                ),
+                timeout: Duration::from_secs(config.optional_bind_timeout_secs.into()),
+            })
+            .collect();
+        Ok(server)
+    }
 
+    pub fn required_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.required.iter().map(|pair| pair.addr)
+    }
+
+    pub async fn run(&self) -> io::Result<()> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for pair in &self.required {
+            tasks.spawn(self.handlers.clone().serve(pair.clone()));
+        }
+        for &listener in &self.optional {
+            let handlers = self.handlers.clone();
+            tasks.spawn(async move {
+                if let Some(pair) = listener.bind().await {
+                    handlers.serve(pair).await;
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(io::Error::other)?;
+        }
         Ok(())
     }
 

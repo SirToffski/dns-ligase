@@ -1,5 +1,8 @@
 use serde::Deserialize;
-use std::net::Ipv4Addr;
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 
 fn default_cache_path() -> String {
     std::env::var("HOME")
@@ -45,10 +48,77 @@ pub struct ClientAllowConfig {
     pub regex: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ServerConfig {
-    pub listen_addr: String,
+    #[serde(deserialize_with = "required_listen_addrs")]
+    pub listen_addr: Vec<String>,
     pub listen_port: u16,
+    #[serde(default)]
+    pub optional_listen_addr: Vec<IpAddr>,
+    #[serde(default = "default_bind_interval")]
+    pub optional_bind_retry_interval_secs: NonZeroU32,
+    #[serde(default = "default_bind_timeout")]
+    pub optional_bind_timeout_secs: u32,
+}
+
+fn default_bind_interval() -> NonZeroU32 {
+    NonZeroU32::new(30).unwrap()
+}
+
+fn default_bind_timeout() -> u32 {
+    300
+}
+
+fn required_listen_addrs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Addresses {
+        Single(String),
+        Multiple(Vec<IpAddr>),
+    }
+    match Addresses::deserialize(d)? {
+        // Preserve the original scalar syntax, including hostnames and bracketed IPv6.
+        Addresses::Single(s) if !s.trim().is_empty() => Ok(vec![s]),
+        Addresses::Multiple(ips) if !ips.is_empty() => {
+            Ok(ips.into_iter().map(|ip| ip.to_string()).collect())
+        }
+        _ => Err(serde::de::Error::custom(
+            "listen_addr needs at least one required address",
+        )),
+    }
+}
+
+impl ServerConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        let mut seen = HashSet::new();
+        let required_ips = self.listen_addr.iter().filter_map(|s| {
+            s.strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .unwrap_or(s)
+                .parse::<IpAddr>()
+                .ok()
+        });
+        for ip in required_ips.chain(self.optional_listen_addr.iter().copied()) {
+            if !seen.insert(ip) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate listener address {ip}"),
+                ));
+            }
+        }
+        for wildcard in seen.iter().filter(|ip| ip.is_unspecified()) {
+            if seen
+                .iter()
+                .any(|ip| ip != wildcard && ip.is_ipv4() == wildcard.is_ipv4())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("wildcard listener {wildcard} overlaps a configured address"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,6 +221,52 @@ manual_allow = []
 regex_block = []
 regex_allow = []
 "#
+    }
+
+    #[test]
+    fn required_and_optional_listeners_parse_with_defaults() {
+        for scalar in ["127.0.0.1", "localhost", "[::1]", "::1"] {
+            let cfg: ServerConfig =
+                toml::from_str(&format!("listen_addr='{scalar}'\nlisten_port=53")).unwrap();
+            assert_eq!(cfg.listen_addr, [scalar]);
+            assert!(cfg.optional_listen_addr.is_empty());
+            assert_eq!(cfg.optional_bind_retry_interval_secs.get(), 30);
+            assert_eq!(cfg.optional_bind_timeout_secs, 300);
+        }
+        let cfg: ServerConfig = toml::from_str(
+            r#"
+            listen_addr = ["192.0.2.53", "2001:db8::53"]
+            listen_port = 5354
+            optional_listen_addr = ["198.51.100.6", "203.0.113.28"]
+            optional_bind_retry_interval_secs = 2
+            optional_bind_timeout_secs = 0
+        "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.listen_addr.len(), 2);
+        assert_eq!(cfg.optional_listen_addr.len(), 2);
+        assert_eq!(cfg.optional_bind_retry_interval_secs.get(), 2);
+        assert_eq!(cfg.optional_bind_timeout_secs, 0);
+    }
+
+    #[test]
+    fn invalid_listener_lists_and_retry_settings_are_rejected() {
+        for fields in [
+            "listen_addr=[]",
+            "listen_addr=''",
+            "listen_addr=['not-an-ip']",
+            "listen_addr=['192.0.2.53', '192.0.2.53']",
+            "listen_addr='[::1]'\noptional_listen_addr=['::1']",
+            "listen_addr='0.0.0.0'\noptional_listen_addr=['192.0.2.53']",
+            "listen_addr='192.0.2.53'\noptional_listen_addr=['bad']",
+            "listen_addr='192.0.2.53'\noptional_bind_retry_interval_secs=0",
+            "listen_addr='192.0.2.53'\noptional_bind_timeout_secs=-1",
+        ] {
+            if let Ok(cfg) = toml::from_str::<ServerConfig>(&format!("listen_port=53\n{fields}")) {
+                assert!(cfg.validate().is_err(), "{fields}");
+            }
+        }
     }
 
     #[test]

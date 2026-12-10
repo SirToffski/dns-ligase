@@ -1,17 +1,21 @@
 [server]
 listen_addr = "127.0.0.1"
 listen_port = 5354
+# For multiple addresses, substitute local IPs for these documentation examples.
+# listen_addr = ["192.0.2.53", "192.0.2.54"]   # replaces the required address above
+# optional_listen_addr = ["198.51.100.6", "203.0.113.28"]
+# optional_bind_retry_interval_secs = 30
+# optional_bind_timeout_secs = 300
 
 [upstream]
 address = "192.168.2.53"
 port = 5354
 transport = "plain"
-# For Cloudflare's malware-filtering DoT resolver, replace the three settings
-# above with the following four settings.
-# address = "1.1.1.2"
+# For DoT, replace the three settings above with your resolver's TLS settings.
+# address = "203.0.113.53"
 # port = 853
 # transport = "tls"
-# tls_server_name = "security.cloudflare-dns.com"
+# tls_server_name = "resolver.example"
 # For a private Unbound CA, set tls_ca_file to its PEM certificate bundle.
 
 [blocklists]
@@ -34,11 +38,11 @@ queries = false
 # Optional per-client policy. Sources are IPs or CIDR ranges.
 # [clients]
 # Forward everything from these sources with no filtering at all.
-# unfiltered = ["192.168.2.54", "192.168.2.53"]
+# unfiltered = ["192.0.2.54", "192.0.2.55"]
 #
 # Allow rules for specific sources only; everyone else stays filtered.
 # Repeat [[clients.allow]] for more groups.
 # [[clients.allow]]
-# sources = ["192.168.2.60"]
+# sources = ["192.0.2.60"]
 # domains = ["ads.example.com", "||tracking.example.net^"]  # exact, or ||x^ for x + subdomains
 # regex = ['(^|\.)metrics\.example\.org$']

@@ -51,13 +51,13 @@ Allow rules take precedence over matching block rules.
 
 ### Concurrency
 
-The listeners admit up to 128 UDP handlers and 64 TCP clients. At capacity, UDP datagrams wait in the kernel receive buffer and TCP connections wait in the listen backlog. A full UDP buffer can drop datagrams. Each upstream pool shares 128 active exchange slots across UDP, TCP and list-host lookups. Waiting for an upstream slot counts toward the exchange's two-second deadline.
+All listen addresses share a limit of 128 active UDP handlers and 64 active TCP clients. At capacity, each address can hold one datagram and one accepted connection waiting for a slot. Further arrivals queue in the kernel. A full UDP buffer can drop datagrams. Each upstream pool shares 128 active exchange slots across UDP, TCP and list-host lookups. Waiting for an upstream slot counts toward the exchange's two-second deadline.
 
 Each query takes a brief read lock to clone one immutable serving snapshot: rules, upstream pool, and query-logging setting. It keeps that snapshot across upstream I/O and CNAME checks. Rebuilds publish a complete replacement under the same lock; in-flight queries finish with their original snapshot.
 
 One coordinator owns periodic refreshes and SIGHUP reloads, so an older build cannot overwrite a completed reload or prune its cache. A SIGHUP arriving during a fetch waits for that bounded fetch to finish. Fetches run concurrently; parsing and filesystem work run on blocking workers, outside the serving lock.
 
-Startup loads manual rules and all readable cached bodies, including stale ones, then binds both UDP and TCP before the first remote refresh. Missing lists are temporarily absent (fail-open); logs distinguish listener readiness from completion of the initial refresh. List-server outages do not prevent DNS from starting. SIGTERM cancels active downloads and saves the currently active cache.
+Startup loads manual rules and all readable cached bodies, including stale ones, then binds UDP and TCP on all required addresses before the first remote refresh. Missing lists are temporarily absent (fail-open); logs distinguish listener readiness from completion of the initial refresh. List-server outages do not prevent DNS from starting. SIGTERM cancels active downloads and saves the currently active cache.
 
 ## Features
 
@@ -103,7 +103,7 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
 - Upstream connection reuse: a bounded pool of connected UDP and TCP sockets to the upstream, shared across queries; timed-out or errored sockets are discarded rather than returned, so a late stray response can never leak into a later query; a dead pooled TCP connection is retried once on a fresh one
 - Replies on both transports must match ID, response bit, opcode and all question names/types/classes. Stale replies are skipped within the deadline; sockets that see stale or malformed replies are discarded. UDP TC replies may have partial answer sections, but must carry the complete matching question before TCP fallback.
 - Each upstream exchange has one 2-second deadline covering checkout, connection, writes, reads, stale replies and the pooled TCP retry. Client TCP I/O is bounded separately, with a 30-second idle timeout. TCP frames send their prefix and body together with NODELAY enabled on both hops.
-- Both listeners bind before readiness. Transient TCP accept errors are logged with a 100 ms backoff so resource pressure cannot cause a busy loop.
+- Required addresses bind before readiness. Optional addresses, such as VPN endpoints, retry independently in the background. Transient TCP accept errors are logged with a 100 ms backoff so resource pressure cannot cause a busy loop.
 
 **Operations**
 
@@ -127,7 +127,7 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
   ```
   dns-ligase stats                        # all recent queries
   dns-ligase stats --blocked              # blocked only
-  dns-ligase stats --src 192.168.1.5      # from a specific client
+  dns-ligase stats --src 192.0.2.5        # from a specific client
   dns-ligase stats --bypassed             # queries from [clients] unfiltered sources
   dns-ligase stats --domain ads --blocked # blocked queries with "ads" in the domain
   dns-ligase stats --since "1 hour ago"   # time window (journalctl syntax)
@@ -202,13 +202,15 @@ sudo setcap 'cap_net_bind_service=+ep' /usr/bin/dns-ligase
 
 ## Configuration
 
+The IPv4 addresses in these examples come from the documentation ranges. Substitute addresses assigned to your host, upstream resolver and clients. [RFC 5737](https://www.rfc-editor.org/rfc/rfc5737.html)
+
 ```toml
 [server]
-listen_addr = "127.0.0.1"
+listen_addr = "192.0.2.53"  # required LAN address
 listen_port = 5354
 
 [upstream]
-address = "192.168.2.53"   # your unbound instance
+address = "192.0.2.1"      # your Unbound instance
 port = 5354
 transport = "plain"        # default when omitted
 
@@ -253,17 +255,34 @@ queries = false
 
 [clients]
 # Optional. See "Per-client rules" below.
-# unfiltered = ["192.168.2.54", "192.168.2.53"]
+# unfiltered = ["192.0.2.54", "192.0.2.55"]
 #
 # [[clients.allow]]
-# sources = ["192.168.2.60"]
+# sources = ["192.0.2.60"]
 # domains = ["ads.example.com", "||tracking.example.net^"]
 # regex   = ['(^|\.)metrics\.example\.org$']
 ```
 
+### Listening on multiple addresses
+
+For a host serving LAN, WireGuard and Tailscale clients, put the LAN address in `listen_addr` and the VPN addresses in `optional_listen_addr`. All addresses use the same port, filtering rules and upstream pool.
+
+```toml
+[server]
+listen_port = 5354
+listen_addr = "192.0.2.53"                             # LAN
+optional_listen_addr = ["198.51.100.6", "203.0.113.28"] # WireGuard, Tailscale
+optional_bind_retry_interval_secs = 30                  # default
+optional_bind_timeout_secs = 300                       # default
+```
+
+To require several addresses at startup, use a nonempty list such as `listen_addr = ["192.0.2.53", "192.0.2.54"]`. Every required address must bind both UDP and TCP before Ligase reports readiness. A failed required bind exits with an error identifying the transport and endpoint.
+
+Each optional address gets an immediate bind attempt while the required listeners serve DNS. By default, Ligase retries a failed bind every 30 seconds and makes a final attempt at five minutes. As soon as both sockets bind, that address starts serving. If the final bind fails, Ligase logs the reason and continues serving the active addresses. Restart Ligase to pick up an address that appears after its deadline. The retry interval must be positive. A timeout of zero makes just the initial attempt.
+
 ### Per-client rules
 
-Sources are IP addresses or CIDR ranges (`192.168.2.54`, `192.168.2.0/24`, `fd00::/8`). IPv4 clients reaching an IPv6 listener as `::ffff:a.b.c.d` match their IPv4 entries.
+Sources are IP addresses or CIDR ranges (`192.0.2.54`, `192.0.2.0/24`, `fd00::/8`). IPv4 clients reaching an IPv6 listener as `::ffff:a.b.c.d` match their IPv4 entries.
 
 - **`unfiltered`** — every query from these sources is forwarded to `[upstream]` with no filtering at all: no block rules, no CNAME check. Logged with action `bypassed` and rule `client_bypass:<entry>`.
 - **`[[clients.allow]]`** — allow rules that apply only to the group's `sources`; every other client is filtered normally, and these sources stay filtered for anything the group doesn't match. A match beats global block rules and exempts the query from CNAME filtering, exactly like a global allow. `domains` entries are exact (`example.com`) or domain-plus-subdomains (`||example.com^`); `regex` entries use the same syntax as `regex_allow`. Logged as `allowed` with a `client_` rule prefix, e.g. `client_allow:ads.example.com`. Repeat the table for more groups; a source in several groups gets the union of their rules.
@@ -276,15 +295,17 @@ TOML single-quoted strings preserve backslashes. For example, `'^ads\.example\.c
 
 ### DNS over TLS and DNSSEC
 
-To use Cloudflare's malware-filtering resolver, replace the existing upstream table with this one.
+For an authenticated TLS upstream, replace the upstream table with the resolver's IP address, port and certificate name.
 
 ```toml
 [upstream]
-address = "1.1.1.2"
+address = "203.0.113.53"
 port = 853
 transport = "tls"
-tls_server_name = "security.cloudflare-dns.com"
+tls_server_name = "resolver.example"
 ```
+
+For Cloudflare's malware-filtering service, set `tls_server_name = "security.cloudflare-dns.com"` and choose an address from its malware-only list. [Cloudflare for Families](https://one.one.one.one/family/)
 
 Ligase dials the configured IP directly and verifies the resolver's certificate against `tls_server_name` and the system's trusted roots. For a DoT-enabled Unbound instance with a private CA, supply its listener address and certificate name and set `tls_ca_file = "/etc/dns-ligase/unbound-ca.pem"`. This PEM bundle is the trust store for that upstream. A SIGHUP reloads the trust store and creates a fresh TLS pool, including when the file path stays the same. An unreadable or invalid CA file rejects the new configuration.
 
@@ -294,7 +315,7 @@ Existing configurations default to `transport = "plain"`, which follows the clie
 
 Blocklist hostnames resolve through `[upstream]`, so dns-ligase can be the machine's only resolver: point DNS at it directly. If you previously worked around the old boot deadlock with a second unbound listener plus a NetworkManager DNS override, that workaround is no longer needed — removing it is a deliberate manual step, nothing in code touches your network config.
 
-Everything except `listen_addr` and `listen_port` is reloadable with `SIGHUP`:
+Changes to `[server]` take effect on restart. Reload other settings with `SIGHUP`.
 
 ```bash
 sudo systemctl reload dns-ligase
@@ -314,32 +335,34 @@ cargo build --locked --release
 
 The tests use local mock resolvers/list servers to cover DNS wire edge cases, response matching and deadlines, CNAME allow precedence, one query-log decision, congested/unavailable journald, list/cache failures, startup readiness, reload races and rollback, timer/cache-path changes, descriptor exhaustion, streamed stats and child cleanup. They do not change the host's DNS settings or require the live LAN resolver.
 
-End-to-end, with the server running:
+With the server running, set `listener` to its address and run the following checks.
 
 ```bash
+listener=192.0.2.53
+
 # blocked by a manual rule → NXDOMAIN
-dig @127.0.0.1 -p 5354 ads.example.com
+dig @"$listener" -p 5354 ads.example.com
 
 # blocked by a regex rule → NXDOMAIN
-dig @127.0.0.1 -p 5354 telemetry-in.battle.net
+dig @"$listener" -p 5354 telemetry-in.battle.net
 
 # subdomain of a ||domain^ blocklist rule → NXDOMAIN
-dig @127.0.0.1 -p 5354 sub.d2pf0ys5xus6n.cloudfront.net
+dig @"$listener" -p 5354 sub.d2pf0ys5xus6n.cloudfront.net
 
 # not blocked → NOERROR with answers
-dig @127.0.0.1 -p 5354 google.com
+dig @"$listener" -p 5354 google.com
 
 # DNSSEC pass-through: expect the ad flag and RRSIG records
-dig @127.0.0.1 -p 5354 cloudflare.com +dnssec
+dig @"$listener" -p 5354 cloudflare.com +dnssec
 
 # Request the A records alone
-dig @127.0.0.1 -p 5354 cloudflare.com A +nodnssec
+dig @"$listener" -p 5354 cloudflare.com A +nodnssec
 
 # Compare a plain DNS reply with Unbound using the same +noedns option
-dig @127.0.0.1 -p 5354 cloudflare.com A +noedns
+dig @"$listener" -p 5354 cloudflare.com A +noedns
 
 # DNSSEC validation failure: expect SERVFAIL through proxy and unbound
-dig @127.0.0.1 -p 5354 dnssec-failed.org
+dig @"$listener" -p 5354 dnssec-failed.org
 ```
 
 Compare any of these against querying your unbound directly — the outputs should match.

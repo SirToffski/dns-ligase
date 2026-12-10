@@ -29,18 +29,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("DNS_LIGASE_CONFIG").ok())
         .unwrap_or_else(|| "config.toml".into());
     let config = reload::read_config(config_path.clone()).await?;
-    let listen_addr = format!(
-        "{}:{}",
-        config.server.listen_addr, config.server.listen_port
-    );
+    let server = config.server.clone();
     let transport = config.upstream.transport;
     let manager = reload::ReloadManager::new(config).await?;
     // Register signals and bind both transports before any remote work begins.
     let hup = signal(SignalKind::hangup())?;
     let term = signal(SignalKind::terminate())?;
-    let forwarder = UdpForwarder::new(&listen_addr, manager.state.clone()).await?;
+    let forwarder = UdpForwarder::from_config(&server, manager.state.clone()).await?;
+    let listen_addrs = forwarder
+        .required_addresses()
+        .map(|addr| addr.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let upstream_addr = manager.state.read().await.upstream.addr();
-    log::info!("Listening on {listen_addr} and forwarding to {upstream_addr} ({transport:?}); manual and cached rules active, remote refresh pending.");
+    log::info!("Listening on {listen_addrs} and forwarding to {upstream_addr} ({transport:?}); manual and cached rules active, remote refresh pending.");
     tokio::select! {
         result = forwarder.run() => result?,
         result = manager.run(config_path, hup, term) => result?,

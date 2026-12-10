@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use crate::blocklist::{Blocklist, MatchOutcome};
 use crate::config::ClientsConfig;
 
-/// A single address or CIDR range, e.g. `192.168.2.54` or `192.168.2.0/24`.
+/// A single address or CIDR range, e.g. `192.0.2.54` or `192.0.2.0/24`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpNet {
     addr: IpAddr,

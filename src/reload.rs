@@ -42,7 +42,10 @@ async fn blocking<T: Send + 'static>(
 pub async fn read_config(path: String) -> io::Result<Config> {
     blocking(move || {
         let text = std::fs::read_to_string(path)?;
-        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        let config: Config =
+            toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        config.server.validate()?;
+        Ok(config)
     })
     .await
 }
@@ -235,10 +238,8 @@ impl ReloadManager {
 
     async fn prepare(&self, mut config: Config, reload: bool) -> io::Result<PreparedUpdate> {
         // Listener changes remain restart-only and are not recorded as active.
-        if config.server.listen_addr != self.config.server.listen_addr
-            || config.server.listen_port != self.config.server.listen_port
-        {
-            log::warn!("Listen address changed; requires restart to take effect");
+        if config.server != self.config.server {
+            log::warn!("Listener settings changed; restart to apply them");
             config.server = self.config.server.clone();
         }
         let cache = self.cache.clone();

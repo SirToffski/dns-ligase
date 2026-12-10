@@ -107,7 +107,7 @@ async fn start_forwarder(upstream_addr: SocketAddr) -> (SocketAddr, tokio::task:
         log_queries: false,
     })));
     let forwarder = UdpForwarder::new("127.0.0.1:0", state).await.unwrap();
-    let listen = forwarder.udp_socket.local_addr().unwrap();
+    let listen = forwarder.required_addresses().next().unwrap();
     let task = tokio::spawn(async move { forwarder.run().await.unwrap() });
     (listen, task)
 }
@@ -319,7 +319,7 @@ fn serialization_rejects_a_message_that_exceeds_tcp_length() {
 }
 
 #[tokio::test]
-async fn saturated_listener_waits_for_capacity_and_resumes_on_release() {
+async fn multiple_listeners_share_the_port_and_wait_for_handler_capacity() {
     let mut rules = Blocklist::new();
     rules.block_domains.insert("blocked.test".into());
     let state = QueryState {
@@ -328,18 +328,23 @@ async fn saturated_listener_waits_for_capacity_and_resumes_on_release() {
         clients: Arc::default(),
         log_queries: false,
     };
-    let fwd = UdpForwarder::new("127.0.0.1:0", Arc::new(RwLock::new(Arc::new(state))))
+    let config = toml::from_str("listen_addr=['127.0.0.1','127.0.0.2']\nlisten_port=0").unwrap();
+    let fwd = UdpForwarder::from_config(&config, Arc::new(RwLock::new(Arc::new(state))))
         .await
         .unwrap();
-    let addr = fwd.udp_socket.local_addr().unwrap();
+    let addresses: Vec<_> = fwd.required_addresses().collect();
+    assert_ne!(addresses[0].port(), 0);
+    assert_eq!(addresses[0].port(), addresses[1].port());
     let udp_slots = fwd
-        .udp_handlers
+        .handlers
+        .udp_slots
         .clone()
         .acquire_many_owned(MAX_UDP_HANDLERS as u32)
         .await
         .unwrap();
     let tcp_slots = fwd
-        .tcp_clients
+        .handlers
+        .tcp_slots
         .clone()
         .acquire_many_owned(MAX_TCP_CLIENTS as u32)
         .await
@@ -349,8 +354,8 @@ async fn saturated_listener_waits_for_capacity_and_resumes_on_release() {
         .serialize()
         .unwrap();
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    udp.send_to(&packet, addr).await.unwrap();
-    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    udp.send_to(&packet, addresses[0]).await.unwrap();
+    let mut tcp = TcpStream::connect(addresses[1]).await.unwrap();
     write_tcp_message(&mut tcp, &packet).await.unwrap();
     let mut buf = [0; 512];
     assert!(timeout(Duration::from_millis(50), udp.recv(&mut buf))

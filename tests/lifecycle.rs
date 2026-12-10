@@ -17,6 +17,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 #[path = "lifecycle/dot.rs"]
 mod dot;
+#[path = "lifecycle/listeners.rs"]
+mod listeners;
 
 static ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,6 +37,7 @@ struct App {
     port: u16,
     upstream_port: u16,
     upstream_options: String,
+    listen_options: String,
     urls: Vec<String>,
     regex_allow_urls: Vec<String>,
     blocked: Vec<String>,
@@ -58,6 +61,7 @@ impl App {
             port,
             upstream_port,
             upstream_options: String::new(),
+            listen_options: String::from("listen_addr='127.0.0.1'"),
             urls: vec![],
             regex_allow_urls: vec![],
             blocked: vec![],
@@ -70,7 +74,7 @@ impl App {
         let text = format!(
             r#"
 [server]
-listen_addr="127.0.0.1"
+{}
 listen_port={}
 [upstream]
 address="127.0.0.1"
@@ -92,6 +96,7 @@ path={}
 [logging]
 queries=false
 "#,
+            self.listen_options,
             self.port,
             self.upstream_port,
             self.upstream_options,
@@ -165,21 +170,22 @@ queries=false
         self.udp_message(&DnsMessage::new_query(1234, name, 1)).await
     }
     async fn udp_message(&self, query: &DnsMessage) -> io::Result<DnsMessage> {
+        self.udp_at("127.0.0.1", query).await
+    }
+    async fn udp_at(&self, host: &str, query: &DnsMessage) -> io::Result<DnsMessage> {
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
-        socket
-            .send_to(
-                &query.serialize()?,
-                ("127.0.0.1", self.port),
-            )
-            .await?;
+        socket.connect((host, self.port)).await?;
+        socket.send(&query.serialize()?).await?;
         let mut buf = [0; 4096];
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await??;
+        let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf)).await??;
         DnsMessage::parse(&buf[..n])
     }
     async fn tcp(&self, name: &str) -> DnsMessage {
+        self.tcp_at("127.0.0.1", name).await
+    }
+    async fn tcp_at(&self, host: &str, name: &str) -> DnsMessage {
         tokio::time::timeout(Duration::from_secs(2), async {
-            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+            let mut stream = TcpStream::connect((host, self.port)).await.unwrap();
             let query = DnsMessage::new_query(1234, name, 1).serialize().unwrap();
             let mut frame = (query.len() as u16).to_be_bytes().to_vec();
             frame.extend(query);
@@ -628,10 +634,11 @@ async fn in_flight_query_keeps_its_original_filtering_generation() {
 }
 
 #[tokio::test]
-async fn tcp_bind_failure_exits_without_a_half_running_service() {
+async fn required_tcp_bind_failure_exits_without_a_half_running_service() {
     let upstream = dns(false).await;
     let mut app = App::new(upstream.port);
-    let _occupied = std::net::TcpListener::bind(("127.0.0.1", app.port)).unwrap();
+    app.listen_options = "listen_addr=['127.0.0.1', '127.0.0.2']".into();
+    let _occupied = std::net::TcpListener::bind(("127.0.0.2", app.port)).unwrap();
     app.start();
     let status = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -645,6 +652,13 @@ async fn tcp_bind_failure_exits_without_a_half_running_service() {
     .unwrap();
     assert!(!status.success());
     assert!(!app.log().contains("Listening on"));
+    assert!(app
+        .log()
+        .contains(&format!("bind TCP 127.0.0.2:{}", app.port)));
+    for ip in ["127.0.0.1", "127.0.0.2"] {
+        UdpSocket::bind((ip, app.port)).await.unwrap();
+    }
+    TcpListener::bind(("127.0.0.1", app.port)).await.unwrap();
 }
 
 #[tokio::test]

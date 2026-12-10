@@ -231,9 +231,8 @@ impl Blocklist {
         if !valid_domain(cleaned) {
             return None;
         }
-        // Never block local names commonly present in hosts files (e.g. the
-        // `127.0.0.1 localhost` lines in StevenBlack). Blocking them would
-        // NXDOMAIN local resolution for the whole LAN.
+        // Hosts files such as StevenBlack include a loopback entry for localhost.
+        // Blocking local names would return NXDOMAIN for clients across the LAN.
         if cleaned.eq_ignore_ascii_case("localhost")
             || cleaned.eq_ignore_ascii_case("localhost.localdomain")
             || cleaned.eq_ignore_ascii_case("broadcasthost")
