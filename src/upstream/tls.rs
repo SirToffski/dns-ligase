@@ -71,8 +71,8 @@ fn load_roots(ca_file: Option<&Path>) -> io::Result<RootCertStore> {
         }
     } else {
         let native = rustls_native_certs::load_native_certs();
-        for e in native.errors {
-            log::warn!("Loading system certificates for DoT: {e}");
+        if !native.errors.is_empty() {
+            log::warn!("Some system trust store entries could not be loaded for upstream DoT");
         }
         roots.add_parsable_certificates(native.certs);
     }
