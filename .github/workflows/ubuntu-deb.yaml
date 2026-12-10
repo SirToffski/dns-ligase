@@ -1,0 +1,89 @@
+name: Build Ubuntu package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Jammy build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl dpkg-dev git liblzma-dev \
+            libssl-dev openssl pkg-config procps
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install stable Rust and cargo-deb
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/install-rust.sh
+          sh /tmp/install-rust.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cargo-deb --version 3.8.0 --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test and package the selected revision
+        run: |
+          cargo test --locked
+          cargo build --locked --release --bin dns-ligase
+          revision="$(git rev-list --count HEAD)+g$(git rev-parse --short HEAD)"
+          cargo deb --no-build --no-strip --deb-revision "$revision"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dns-ligase-ubuntu-amd64
+          path: target/debian/dns-ligase_*_amd64.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  install-test:
+    name: Install and resolve on Ubuntu ${{ matrix.release }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['22.04', '24.04', '26.04']
+    container: ubuntu:${{ matrix.release }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dns-ligase-ubuntu-amd64
+
+      - name: Install the packaged binary and its runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./*.deb dnsutils
+          dpkg-query -W -f='${Conffiles}\n' dns-ligase | grep -F /etc/dns-ligase/config.toml
+          test -r /usr/lib/systemd/system/dns-ligase.service
+
+      - name: Query the installed daemon over UDP and TCP
+        shell: bash
+        run: |
+          # Keep the example's local block rule and avoid downloading lists.
+          sed 's/^urls = .*/urls = []/' /etc/dns-ligase/config.toml > /tmp/smoke.toml
+          RUST_LOG=info /usr/bin/dns-ligase --config /tmp/smoke.toml > /tmp/ligase.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            grep -q 'Listening on' /tmp/ligase.log && break
+            kill -0 "$pid" || { cat /tmp/ligase.log; exit 1; }
+            sleep 0.1
+          done
+          for transport in +notcp +tcp; do
+            dig @127.0.0.1 -p 5354 ads.example.com A "$transport" +time=2 +tries=1 +noall +comments |
+              grep 'status: NXDOMAIN'
+          done

@@ -172,6 +172,20 @@ DNS_LIGASE_SOURCE="git+file://${repo}#commit=${revision}" makepkg --check
 
 The package's `check()` runs `cargo test --locked`. The recipe disables makepkg's C/C++ LTO because mimalloc includes C code, while retaining Rust's ThinLTO from `Cargo.toml`. The manual GitHub workflow pins its selected checkout commit through this same override and checks that the packaged source revision matches. Nothing publishes or installs the resulting package automatically.
 
+**Ubuntu LTS (amd64)**
+
+Under **Actions → Build Ubuntu package → Run workflow**, select the branch or tag to package. After the run passes, download and extract the `dns-ligase-ubuntu-amd64` artifact. The workflow builds the binary on Ubuntu 22.04 and installs the same package on 22.04, 24.04 and 26.04, checking a DNS response over UDP and TCP on each release.
+
+Install the file from the directory where you extracted it, then configure your upstream before starting the service.
+
+```bash
+sudo apt install ./dns-ligase_*_amd64.deb
+sudoedit /etc/dns-ligase/config.toml
+sudo systemctl enable --now dns-ligase
+```
+
+APT resolves the package's dependencies and dpkg tracks the configuration as a conffile. Each build's version includes the Git commit count and short hash.
+
 **From source:**
 
 ```bash

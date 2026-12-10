@@ -2,6 +2,28 @@
 name = "rust_dns"
 version = "0.5.0"
 edition = "2021"
+description = "DNS filtering forwarder with authenticated DNS over TLS upstreams"
+license = "MIT"
+repository = "https://github.com/SirToffski/dns-ligase"
+
+[package.metadata.deb]
+name = "dns-ligase"
+maintainer = "SirToffski <SirToffski@users.noreply.github.com>"
+copyright = "2026 SirToffski"
+license-file = ["LICENSE", "4"]
+section = "net"
+extended-description = "Filters LAN DNS queries using blocklists and per-client rules, then forwards permitted queries to a local or public resolver over plain DNS or DNS over TLS."
+depends = "$auto, ca-certificates, init-system-helpers"
+recommends = "systemd"
+assets = [
+    ["target/release/dns-ligase", "usr/bin/", "755"],
+    ["config.toml", "etc/dns-ligase/config.toml", "644"],
+]
+maintainer-scripts = "systemd/"
+
+[package.metadata.deb.systemd-units]
+enable = false
+start = false
 
 [profile.release]
 lto = "thin"
