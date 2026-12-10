@@ -15,6 +15,9 @@ path = "src/main.rs"
 [dependencies]
 # async runtime: essential for high-performance networking
 tokio = { version = "1.36", features = ["full"] }
+# Authenticated DNS over TLS on the existing Tokio runtime
+tokio-rustls = "0.26"
+rustls-native-certs = "0.8"
 # configuration: simple TOML parsing
 toml = "0.8"
 # serde: required for toml and general data mapping

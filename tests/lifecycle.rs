@@ -15,6 +15,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
+#[path = "lifecycle/dot.rs"]
+mod dot;
+
 static ID: AtomicUsize = AtomicUsize::new(0);
 
 fn free_test_port() -> u16 {
@@ -31,6 +34,7 @@ struct App {
     dir: PathBuf,
     port: u16,
     upstream_port: u16,
+    upstream_options: String,
     urls: Vec<String>,
     regex_allow_urls: Vec<String>,
     blocked: Vec<String>,
@@ -53,6 +57,7 @@ impl App {
             dir,
             port,
             upstream_port,
+            upstream_options: String::new(),
             urls: vec![],
             regex_allow_urls: vec![],
             blocked: vec![],
@@ -71,6 +76,7 @@ listen_port={}
 address="127.0.0.1"
 port={}
 use_tcp=false
+{}
 [blocklists]
 urls={}
 regex_allow_urls={}
@@ -88,6 +94,7 @@ queries=false
 "#,
             self.port,
             self.upstream_port,
+            self.upstream_options,
             serde_json::to_string(&self.urls).unwrap(),
             serde_json::to_string(&self.regex_allow_urls).unwrap(),
             self.interval,
@@ -155,10 +162,13 @@ queries=false
             .success());
     }
     async fn udp(&self, name: &str) -> io::Result<DnsMessage> {
+        self.udp_message(&DnsMessage::new_query(1234, name, 1)).await
+    }
+    async fn udp_message(&self, query: &DnsMessage) -> io::Result<DnsMessage> {
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         socket
             .send_to(
-                &DnsMessage::new_query(1234, name, 1).serialize()?,
+                &query.serialize()?,
                 ("127.0.0.1", self.port),
             )
             .await?;

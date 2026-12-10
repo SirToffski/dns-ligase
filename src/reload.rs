@@ -12,7 +12,7 @@ use crate::blocklist::{
     DisabledRules, DownloadResult, FetchJob, ListFormat,
 };
 use crate::clients::ClientPolicy;
-use crate::config::Config;
+use crate::config::{Config, UpstreamTransport};
 use crate::upstream::{QueryState, QueryStateHandle, Upstream};
 
 pub struct ReloadManager {
@@ -202,8 +202,9 @@ fn assemble(
 
 impl ReloadManager {
     pub async fn new(config: Config) -> io::Result<Self> {
-        let (cache, bl, clients, config) = blocking(move || {
+        let (cache, bl, clients, upstream, config) = blocking(move || {
             let manual = manual_rules(&config)?;
+            let upstream = Arc::new(Upstream::from_config(&config.upstream)?);
             let clients = client_policy(&config)?;
             let cache = match CachedLists::load_from_disk(&config.cache.path) {
                 Ok(cache) => cache,
@@ -216,12 +217,9 @@ impl ReloadManager {
             };
             let bodies = cache.cached_bodies(&all_urls(&config), &config.cache.path);
             let bl = assemble(&config, manual, &bodies)?;
-            Ok((cache, bl, clients, config))
+            Ok((cache, bl, clients, upstream, config))
         })
         .await?;
-        let upstream = Arc::new(Upstream::new(
-            (config.upstream.address, config.upstream.port).into(),
-        ));
         let state = Arc::new(RwLock::new(Arc::new(QueryState {
             upstream,
             blocklist: Arc::new(bl),
@@ -235,7 +233,7 @@ impl ReloadManager {
         })
     }
 
-    async fn prepare(&self, mut config: Config) -> io::Result<PreparedUpdate> {
+    async fn prepare(&self, mut config: Config, reload: bool) -> io::Result<PreparedUpdate> {
         // Listener changes remain restart-only and are not recorded as active.
         if config.server.listen_addr != self.config.server.listen_addr
             || config.server.listen_port != self.config.server.listen_port
@@ -246,8 +244,17 @@ impl ReloadManager {
         let cache = self.cache.clone();
         let old_path = self.config.cache.path.clone();
         let upstream = self.state.read().await.upstream.clone();
+        // SIGHUP also picks up rotated certificates at the same path. Periodic
+        // list refreshes keep their warm connections.
+        let replace_upstream = config.upstream != self.config.upstream
+            || (reload && config.upstream.transport == UpstreamTransport::Tls);
         blocking(move || {
             let manual = manual_rules(&config)?;
+            let upstream = if replace_upstream {
+                Arc::new(Upstream::from_config(&config.upstream)?)
+            } else {
+                upstream
+            };
             let clients = client_policy(&config)?;
             let cache = if old_path != config.cache.path {
                 cache.migrate_to(&old_path, &config.cache.path, &all_urls(&config))?
@@ -259,12 +266,6 @@ impl ReloadManager {
                 .cache_ttl_secs
                 .unwrap_or(config.blocklists.refresh_interval_secs);
             let (fresh, jobs) = cache.plan_fetches(&all_urls(&config), ttl, &config.cache.path);
-            let address = (config.upstream.address, config.upstream.port).into();
-            let upstream = if upstream.addr() == address {
-                upstream
-            } else {
-                Arc::new(Upstream::new(address))
-            };
             Ok(PreparedUpdate {
                 config,
                 cache,
@@ -369,7 +370,7 @@ impl ReloadManager {
                 log::info!("Refreshing blocklists...");
                 self.config.clone()
             };
-            match self.prepare(config).await {
+            match self.prepare(config, reload).await {
                 Ok(mut update) => {
                     let jobs = std::mem::take(&mut update.jobs);
                     let downloaded = tokio::select! {
@@ -406,17 +407,10 @@ impl ReloadManager {
 
 fn log_config_changes(old_config: &Config, new_config: &Config) {
     // Upstream
-    if old_config.upstream.address != new_config.upstream.address
-        || old_config.upstream.port != new_config.upstream.port
-    {
+    if old_config.upstream != new_config.upstream {
         log::info!(
-            "Upstream: {}:{} -> {}:{} (use_tcp: {} -> {})",
-            old_config.upstream.address,
-            old_config.upstream.port,
-            new_config.upstream.address,
-            new_config.upstream.port,
-            old_config.upstream.use_tcp,
-            new_config.upstream.use_tcp
+            "Upstream: {:?} -> {:?}",
+            old_config.upstream, new_config.upstream
         );
     }
 

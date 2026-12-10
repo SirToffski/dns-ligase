@@ -74,12 +74,26 @@ pub struct LoggingConfig {
     pub namespace: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamTransport {
+    #[default]
+    Plain,
+    Tls,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub address: Ipv4Addr,
     pub port: u16,
-    #[allow(dead_code)]
+    /// Accepted for compatibility with older configurations.
+    #[serde(default)]
     pub use_tcp: bool,
+    #[serde(default)]
+    pub transport: UpstreamTransport,
+    pub tls_server_name: Option<String>,
+    pub tls_ca_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +161,23 @@ regex_allow = []
         assert!(cfg.blocklists.regex_allow_urls.is_empty());
         assert!(cfg.blocklists.allowlist_urls.is_empty());
         assert_eq!(cfg.clients, ClientsConfig::default());
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_tls_settings_are_rejected() {
+        for fields in [
+            "transprot = 'tls'",
+            "transport = 'typo'",
+            "tls_server_name = 'resolver.test'",
+            "tls_ca_file = '/unused'",
+            "transport = 'tls'",
+            "transport = 'tls'\ntls_server_name = 'invalid name'",
+        ] {
+            let input = format!("address='127.0.0.1'\nport=853\n{fields}");
+            if let Ok(config) = toml::from_str::<UpstreamConfig>(&input) {
+                assert!(crate::upstream::Upstream::from_config(&config).is_err(), "{fields}");
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 A small DNS filtering forwarder written in Rust. It listens for DNS queries on UDP and TCP, checks the requested name and record type against blocklists and allowlists, and forwards permitted queries to an upstream resolver. Domain-wide blocks return `NXDOMAIN`. Type-specific blocks return an empty `NOERROR` answer (NODATA) so other record types can still resolve.
 
-It is intended to sit in front of a local validating resolver (unbound) as a lightweight replacement for AdGuard Home — no web UI, no admin API, no auto-updater, no third-party binary in the DNS path for the whole LAN.
+It can sit in front of a local validating resolver such as Unbound, or connect directly to a public validating resolver over authenticated DNS over TLS (DoT). It is a lightweight replacement for AdGuard Home — no web UI, no admin API, no auto-updater, no third-party binary in the DNS path for the whole LAN.
 
 > **Status: work in progress.** The core pipeline works end to end and has been verified against real blocklists and a real unbound instance with `dig`. It runs under systemd in tens of MB. Still young — read the known issues before putting it in front of anything you care about.
 
@@ -19,7 +19,7 @@ client → UDP/TCP listener → parse DNS wire format → extract QNAME
                                                         ↓
                                               check allow/block rules
                                                    ↙          ↘
-                                          NXDOMAIN         forward to unbound
+                                          NXDOMAIN         forward to upstream
                                                                   ↓
                                                           relay response back
 ```
@@ -86,7 +86,7 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
 - Configurable freshness window (`cache_ttl_secs`) — lists within it aren't refetched
 - On fetch failure (including an incomplete response body), the last good copy is used. A valid download remains usable even if saving its cache file fails; cache files are replaced atomically and failed metadata saves are retried.
 - List requests have a 5-second connection timeout and a 30-second overall deadline, including any missing-body conditional-GET retry.
-- All list hostnames, including redirect destinations, resolve through the configured `[upstream]`, with TCP fallback for truncated DNS replies. Fetches connect directly without environment proxies or system-resolver fallback, so dns-ligase can itself be the system resolver without a circular dependency.
+- All list hostnames, including redirect destinations, resolve through the configured upstream transport. Plain UDP retries truncated replies over TCP. Fetches connect directly without environment proxies or system-resolver fallback, so dns-ligase can itself be the system resolver without a circular dependency.
 - Entries for URLs removed from config are pruned automatically
 
 **DNS**
@@ -96,7 +96,8 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
 - Hand-written wire format parser and serializer
 - Name compression pointers with bounds checks and a jump limit
 - Names retain literal dots, backslashes and arbitrary label bytes using decimal escapes internally; only actual label boundaries become dots. Reserved label types and overlong names are rejected. Forwarded queries retain their original wire layout and compression pointers.
-- Plain DNS queries stay plain. For EDNS queries, the forwarder advertises a 1232-byte UDP buffer to Unbound and preserves the client's DO bit and options. Locally generated EDNS replies carry a minimal OPT record with the client's DO bit.
+- Queries without EDNS stay free of EDNS. For EDNS queries, the forwarder advertises a 1232-byte UDP buffer and preserves the client's DO bit and options. Locally generated EDNS replies carry a minimal OPT record with the client's DO bit.
+- In DoT mode, UDP and TCP clients share a pool of certificate-verified TLS connections to the upstream. The two-second exchange deadline includes the handshake and any retry on a fresh TLS connection. Authentication or connection failure returns `SERVFAIL`. All retries use TLS.
 - An upstream timeout or failed exchange returns `SERVFAIL` with the original query ID and question. TCP clients can send their next query on the same connection.
 - Truncation handling: if an upstream UDP response comes back with TC set, the query is retried over TCP. A response exceeding the client's UDP path is reduced to a TC reply with the question and OPT when they fit. Oversized OPT options are dropped. The client limit is its advertised size, with a 512-byte minimum and the IPv4 UDP payload ceiling; without OPT it is 512 bytes.
 - Upstream connection reuse: a bounded pool of connected UDP and TCP sockets to the upstream, shared across queries; timed-out or errored sockets are discarded rather than returned, so a late stray response can never leak into a later query; a dead pooled TCP connection is retried once on a fresh one
@@ -143,7 +144,7 @@ Startup loads manual rules and all readable cached bodies, including stale ones,
 ## Requirements
 
 - Linux (x86_64). Windows and macOS are explicitly out of scope.
-- A local validating resolver to forward to — unbound is what this is built around.
+- A reachable IPv4 upstream resolver. Choose a validating resolver for DNSSEC.
 - Rust stable.
 
 ## Install
@@ -195,7 +196,7 @@ listen_port = 5354
 [upstream]
 address = "192.168.2.53"   # your unbound instance
 port = 5354
-use_tcp = false            # currently unused
+transport = "plain"        # default when omitted
 
 [blocklists]
 urls = [
@@ -259,7 +260,23 @@ Unknown keys under `[clients]` (e.g. a typo like `unfilterd`) are an error rathe
 
 TOML single-quoted strings preserve backslashes. For example, `'^ads\.example\.com$'` and `"^ads\\.example\\.com$"` are equivalent regexes. A glob such as `"*.example.com"` is not a valid regex; use `'(^|\.)example\.com$'` for that domain and its subdomains. Invalid manual regexes reject startup/reload; unsupported remote patterns (including lookaround) are skipped with diagnostics rather than silently rewritten.
 
-If you point `upstream` at a public resolver instead of a local validating one, you lose the DNSSEC validation this is designed around.
+### DNS over TLS and DNSSEC
+
+To use Cloudflare's malware-filtering resolver, replace the existing upstream table with this one.
+
+```toml
+[upstream]
+address = "1.1.1.2"
+port = 853
+transport = "tls"
+tls_server_name = "security.cloudflare-dns.com"
+```
+
+Ligase dials the configured IP directly and verifies the resolver's certificate against `tls_server_name` and the system's trusted roots. For a DoT-enabled Unbound instance with a private CA, supply its listener address and certificate name and set `tls_ca_file = "/etc/dns-ligase/unbound-ca.pem"`. This PEM bundle is the trust store for that upstream. A SIGHUP reloads the trust store and creates a fresh TLS pool, including when the file path stays the same. An unreadable or invalid CA file rejects the new configuration.
+
+DNSSEC validation takes place at the upstream resolver. Ligase passes through DNSSEC flags, signatures and validation failures for forwarded answers. DoT authenticates the upstream hop. Clients relying on the AD flag also trust their LAN connection to Ligase. Locally generated blocks and locally truncated replies clear AD.
+
+Existing configurations default to `transport = "plain"`, which follows the client's transport and retries truncated UDP replies over TCP. The legacy `use_tcp` key is still accepted and ignored.
 
 Blocklist hostnames resolve through `[upstream]`, so dns-ligase can be the machine's only resolver: point DNS at it directly. If you previously worked around the old boot deadlock with a second unbound listener plus a NetworkManager DNS override, that workaround is no longer needed — removing it is a deliberate manual step, nothing in code touches your network config.
 
@@ -324,7 +341,6 @@ Measure memory with your configured lists. A refresh temporarily holds both the 
 
 ## Known issues
 
-- **`use_tcp` config field** is parsed but ignored; upstream transport follows the client's transport, not config.
 - **Cold boot with an empty cache serves manual rules immediately while remote lists load** (fail-open for missing lists). If the fetch fails, it retries on the next configured refresh or SIGHUP once the upstream/list servers are reachable.
 
 Not yet implemented:

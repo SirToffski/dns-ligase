@@ -4,17 +4,25 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::blocklist::{Blocklist, MatchOutcome};
 use crate::clients::ClientPolicy;
+use crate::config::UpstreamConfig;
 use crate::dns::{
     qtype_str, query_with_udp_size, DnsHeader, DnsMessage, DnsQuestion, EDNS_DO, MAX_DNS_MESSAGE,
 };
 use crate::journald;
+
+mod tls;
+use tls::UpstreamTls;
+
+// One framed exchange implementation for plain TCP and authenticated TLS.
+trait DnsStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> DnsStream for T {}
 
 #[cfg(test)]
 #[path = "wire_forward_tests.rs"]
@@ -161,15 +169,17 @@ fn upstream_timeout(transport: &str) -> io::Error {
 /// less machinery.
 pub struct Upstream {
     addr: SocketAddr,
+    tls: Option<UpstreamTls>,
     exchanges: Semaphore,
     udp_pool: Mutex<VecDeque<UdpSocket>>,
-    tcp_pool: Mutex<VecDeque<TcpStream>>,
+    tcp_pool: Mutex<VecDeque<Box<dyn DnsStream>>>,
 }
 
 impl Upstream {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
+            tls: None,
             exchanges: Semaphore::new(MAX_ACTIVE_EXCHANGES),
             udp_pool: Mutex::new(VecDeque::new()),
             tcp_pool: Mutex::new(VecDeque::new()),
@@ -180,11 +190,16 @@ impl Upstream {
         self.addr
     }
 
+    pub fn from_config(config: &UpstreamConfig) -> io::Result<Self> {
+        let mut upstream = Self::new((config.address, config.port).into());
+        upstream.tls = UpstreamTls::from_config(config)?;
+        Ok(upstream)
+    }
+
     /// Resolve `host` to IPv4 addresses via the configured upstream.
     ///
-    /// Builds an A query, sends it through the existing pooled UDP path
-    /// (reusing connection pooling, timeouts, and response-ID validation),
-    /// and returns the answer-section A records. An empty Vec means the
+    /// Sends an A query through the configured upstream transport and
+    /// returns the answer-section A records. An empty Vec means the
     /// response carried no A records — the caller decides what to do.
     pub async fn resolve_a(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
         let id = INTERNAL_QUERY_ID.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +228,7 @@ impl Upstream {
             ClientTransport::Udp => self.udp_wire(query, &mut validator).await?,
             ClientTransport::Tcp => self.tcp_wire(query, &mut validator).await?,
         };
-        if matches!(transport, ClientTransport::Udp) && tc_bit_set(&wire) {
+        if self.tls.is_none() && matches!(transport, ClientTransport::Udp) && tc_bit_set(&wire) {
             wire = self.tcp_wire(query, &mut validator).await?;
         }
         let message = validator.message.ok_or_else(|| {
@@ -238,6 +253,10 @@ impl Upstream {
         query: &[u8],
         validator: &mut ReplyValidator<'_>,
     ) -> io::Result<Vec<u8>> {
+        // UDP clients and internal list-host lookups also use the TLS stream pool.
+        if self.tls.is_some() {
+            return self.tcp_wire(query, validator).await;
+        }
         let deadline = Instant::now() + UPSTREAM_TIMEOUT;
         timeout_at(deadline, self.udp_exchange(query, validator, deadline))
             .await
@@ -344,6 +363,10 @@ impl Upstream {
         }
         let stream = TcpStream::connect(self.addr).await?;
         stream.set_nodelay(true)?;
+        let stream: Box<dyn DnsStream> = match &self.tls {
+            Some(tls) => Box::new(tls.connect(stream).await?),
+            None => Box::new(stream),
+        };
         let (stream, bytes, reusable) =
             Self::tcp_query_on(stream, query, validator, deadline).await?;
         if reusable {
@@ -352,7 +375,7 @@ impl Upstream {
         Ok(bytes)
     }
 
-    async fn return_tcp(&self, stream: TcpStream) {
+    async fn return_tcp(&self, stream: Box<dyn DnsStream>) {
         let mut pool = self.tcp_pool.lock().await;
         if pool.len() < TCP_POOL_CAP {
             pool.push_back(stream);
@@ -360,12 +383,14 @@ impl Upstream {
     }
 
     async fn tcp_query_on(
-        mut stream: TcpStream,
+        mut stream: Box<dyn DnsStream>,
         query: &[u8],
         validator: &mut ReplyValidator<'_>,
         deadline: Instant,
-    ) -> io::Result<(TcpStream, Vec<u8>, bool)> {
+    ) -> io::Result<(Box<dyn DnsStream>, Vec<u8>, bool)> {
         write_tcp_frame(&mut stream, query, deadline).await?;
+        // rustls can buffer a successful write. Flush before awaiting the reply.
+        stream.flush().await?;
         let mut reusable = true;
         loop {
             if Instant::now() >= deadline {
@@ -732,7 +757,11 @@ async fn write_tcp_message(stream: &mut TcpStream, msg: &[u8]) -> io::Result<()>
 
 /// Pass the prefix and body to TCP together. NODELAY on both hops also avoids
 /// delayed-ACK stalls when a peer splits its own reads or writes.
-async fn write_tcp_frame(stream: &mut TcpStream, msg: &[u8], deadline: Instant) -> io::Result<()> {
+async fn write_tcp_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    msg: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     let len = u16::try_from(msg.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS TCP message too long"))?;
     let mut frame = Vec::with_capacity(msg.len() + 2);

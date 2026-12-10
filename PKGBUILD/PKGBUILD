@@ -7,8 +7,8 @@ pkgdesc='DNS forwarder with blocklist support'
 arch=('x86_64')
 url='https://github.com/SirToffski/dns-ligase'
 license=('MIT')
-depends=('gcc-libs' 'openssl')
-makedepends=('cargo' 'git')
+depends=('gcc-libs' 'openssl' 'ca-certificates')
+makedepends=('cargo' 'cmake' 'git')
 # CI/local review builds can pin the selected checkout without fetching main.
 _source_url="${DNS_LIGASE_SOURCE:-git+https://github.com/SirToffski/dns-ligase.git}"
 source=("$_pkgname::$_source_url")

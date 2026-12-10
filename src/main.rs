@@ -33,13 +33,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}:{}",
         config.server.listen_addr, config.server.listen_port
     );
+    let transport = config.upstream.transport;
     let manager = reload::ReloadManager::new(config).await?;
     // Register signals and bind both transports before any remote work begins.
     let hup = signal(SignalKind::hangup())?;
     let term = signal(SignalKind::terminate())?;
     let forwarder = UdpForwarder::new(&listen_addr, manager.state.clone()).await?;
     let upstream_addr = manager.state.read().await.upstream.addr();
-    log::info!("Listening on {listen_addr} and forwarding to {upstream_addr}; manual and cached rules active, remote refresh pending.");
+    log::info!("Listening on {listen_addr} and forwarding to {upstream_addr} ({transport:?}); manual and cached rules active, remote refresh pending.");
     tokio::select! {
         result = forwarder.run() => result?,
         result = manager.run(config_path, hup, term) => result?,
