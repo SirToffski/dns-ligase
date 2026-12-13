@@ -159,6 +159,14 @@ sudo systemctl enable --now dns-ligase
 
 Installs the binary to `/usr/bin/dns-ligase`, config to `/etc/dns-ligase/config.toml` (marked `backup=`, so pacman won't clobber your edits), and the unit to `/usr/lib/systemd/system/`.
 
+The PKGBUILD ignores inherited `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, and Cargo's configured `rustflags`. By default, it passes no extra Rust flags. The release profile in `Cargo.toml` controls ThinLTO, codegen units, and stripping. The recipe disables makepkg's C/C++ LTO because mimalloc includes C code.
+
+To add flags for this build and its tests, set `ADDITIONAL_RUSTFLAGS` when running `makepkg`. For example, if you only plan to run the binary on the build machine, you can tune it for that CPU.
+
+```bash
+ADDITIONAL_RUSTFLAGS='-C target-cpu=native' makepkg -si
+```
+
 The Git package normally builds upstream HEAD. To package a local committed revision, copy the recipe to a separate build directory (makepkg updates `pkgver` and creates build files):
 
 ```bash
@@ -170,7 +178,7 @@ cd "$build_dir"
 DNS_LIGASE_SOURCE="git+file://${repo}#commit=${revision}" makepkg --check
 ```
 
-The package's `check()` runs `cargo test --locked`. The recipe disables makepkg's C/C++ LTO because mimalloc includes C code, while retaining Rust's ThinLTO from `Cargo.toml`. The manual GitHub workflow pins its selected checkout commit through this same override and checks that the packaged source revision matches. Nothing publishes or installs the resulting package automatically.
+The package's `check()` runs `cargo test --locked`. The manual GitHub workflow pins its selected checkout commit through this same override and checks that the packaged source revision matches. Nothing publishes or installs the resulting package automatically.
 
 **Ubuntu LTS (amd64)**
 

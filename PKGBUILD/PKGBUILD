@@ -18,24 +18,31 @@ backup=('etc/dns-ligase/config.toml')
 # links with Clang. Keep Rust's ThinLTO from Cargo.toml, disable C/C++ LTO.
 options=(!debug !lto)
 
+# Optional extra flags, e.g. ADDITIONAL_RUSTFLAGS='-C target-cpu=native' makepkg
+_additional_rustflags="${ADDITIONAL_RUSTFLAGS:-}"
+
 pkgver() {
     cd "$srcdir/$_pkgname"
     printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
-prepare() {
+_cargo() {
     cd "$srcdir/$_pkgname"
-    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+    # Even an empty RUSTFLAGS overrides Cargo's configured rustflags.
+    # CARGO_ENCODED_RUSTFLAGS would take precedence over RUSTFLAGS.
+    env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="$_additional_rustflags" cargo "$@"
+}
+
+prepare() {
+    _cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
 }
 
 build() {
-    cd "$srcdir/$_pkgname"
-    cargo build --release --locked --bin dns-ligase
+    _cargo build --release --locked --bin dns-ligase
 }
 
 check() {
-    cd "$srcdir/$_pkgname"
-    cargo test --locked
+    _cargo test --locked
 }
 
 package() {
